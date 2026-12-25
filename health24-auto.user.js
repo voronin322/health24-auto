@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Health24 Автоматизація направлень (Гістопатологія)
 // @namespace    https://mis.h24.ua/
-// @version      1.0.7
+// @version      1.0.8
 // @description  Автоматичний пошук, взяття в роботу, підписання авточернетки з ЛІС (або створення звіту) та погашення направлень у МІС Health24
 // @match        https://mis.h24.ua/new/*
 // @updateURL    https://raw.githubusercontent.com/voronin322/health24-auto/main/health24-auto.user.js
@@ -255,13 +255,40 @@
   }
 
   // ===================== STEP 1: SEARCH DIRECTIONS =====================
+  let pendingDirectionsRetrigger = false;
+
   function openDirectionsSearch(req, forceReload = false) {
     const url = `https://mis.h24.ua/new/profile/doctor/directions?inEhealth=true&requisition=${encodeURIComponent(req)}&categoryCode=laboratory_procedure`;
-    if (forceReload && location.href === url) {
-      location.reload();
-    } else {
-      location.href = url;
+    if (forceReload) {
+      if (location.href === url) location.reload();
+      else location.href = url;
+      return;
     }
+
+    // SPA-перехід без перезавантаження сторінки, щоб у Health24 не злітав кеш КЕП у пам'яті!
+    if (getPageType().type === 'directions') {
+      lastHandledUrl = '';
+      pendingDirectionsRetrigger = true;
+      setTimeout(() => {
+        if (state.running && !busy && pendingDirectionsRetrigger) {
+          pendingDirectionsRetrigger = false;
+          tick();
+        }
+      }, 400);
+      return;
+    }
+
+    const navLink =
+      document.querySelector('a.sidebar-tab[href*="/directions"]') ||
+      [...document.querySelectorAll('a.sidebar-tab, button.sidebar-tab')].find(
+        (el) => !el.closest('#h24-auto-panel') && isVisible(el) && normText(el).toLowerCase() === 'направлення'
+      );
+    if (navLink) {
+      clickEl(navLink);
+      return;
+    }
+
+    location.href = url;
   }
 
   async function ensureSearchTriggered(req) {
@@ -270,46 +297,52 @@
       return links.some((a) => normText(a).toUpperCase().includes(req.toUpperCase()));
     };
 
-    // Спочатку чекаємо до 6с, поки Angular сам підвантажить результати з URL-параметрів
-    const autoLoaded = await waitFor(() => {
-      if (hasRowsForReq()) return 'rows';
-      const txt = document.body?.innerText || '';
-      if (txt.includes('Кількість направлень : 0') || txt.includes('Направлень не знайдено')) return 'empty';
-      return null;
-    }, 6000, 400);
+    // Якщо потрібний номер уже є у URL — чекаємо до 5с, поки Angular підвантажить результати сам
+    const urlReq = (new URLSearchParams(location.search).get('requisition') || '').toUpperCase();
+    if (urlReq === req.toUpperCase()) {
+      const autoLoaded = await waitFor(() => {
+        if (hasRowsForReq()) return 'rows';
+        const txt = document.body?.innerText || '';
+        if (txt.includes('Кількість направлень : 0') || txt.includes('Направлень не знайдено')) return 'empty';
+        return null;
+      }, 5000, 350);
+      if (autoLoaded === 'rows') return true;
+      if (!state.running) return false;
+    } else if (hasRowsForReq()) {
+      return true;
+    }
 
-    if (autoLoaded === 'rows') return true;
-    if (!state.running) return false;
-
-    // Якщо не підвантажилось само — відкриваємо "Параметри пошуку" і тиснемо "Пошук"
+    // Відкриваємо "Параметри пошуку" (якщо приховано), вводимо номер і тиснемо "Пошук" без перезавантаження сторінки
     let reqInput = document.querySelector('input[formcontrolname="requisition"]');
     if (!reqInput || !isVisible(reqInput)) {
       const paramsBtn = [...document.querySelectorAll('button, span, div, a')].find(
-        (el) => isVisible(el) && normText(el).toLowerCase() === 'параметри пошуку'
+        (el) => !el.closest('#h24-auto-panel') && isVisible(el) && normText(el).toLowerCase() === 'параметри пошуку'
       );
       if (paramsBtn) {
         clickEl(paramsBtn);
-        await sleep(600);
+        await sleep(500);
       }
       reqInput = document.querySelector('input[formcontrolname="requisition"]');
     }
 
     if (reqInput && isVisible(reqInput)) {
       setAngularInput(reqInput, req);
-      await sleep(300);
+      await sleep(250);
 
       // Перевіряємо тумблер "Пошук в ЕСОЗ"
       const esozLabel = [...document.querySelectorAll('label, span, div')].find(
-        (el) => isVisible(el) && el.children.length <= 2 && normText(el).toLowerCase() === 'пошук в есоз'
+        (el) => !el.closest('#h24-auto-panel') && isVisible(el) && el.children.length <= 2 && normText(el).toLowerCase() === 'пошук в есоз'
       );
       if (esozLabel) {
         const container = esozLabel.parentElement;
-        const cb = container?.querySelector('input[type="checkbox"], [role="switch"]');
+        const cb =
+          container?.querySelector('input[type="checkbox"], [role="switch"]') ||
+          container?.parentElement?.querySelector('input[type="checkbox"], [role="switch"]');
         if (cb) {
           const isChecked = cb.checked || cb.getAttribute('aria-checked') === 'true';
           if (!isChecked) {
             clickEl(cb);
-            await sleep(300);
+            await sleep(250);
           }
         }
       }
@@ -432,15 +465,6 @@
       item.status = 'working';
       saveState();
       renderUI();
-    }
-
-    // Якщо в URL інший номер — переходимо одразу на пошук потрібного
-    const urlParams = new URLSearchParams(location.search);
-    const urlReq = (urlParams.get('requisition') || '').toUpperCase();
-    if (urlReq !== item.req.toUpperCase()) {
-      addLog(`🔎 Шукаю ${item.req}...`);
-      openDirectionsSearch(item.req);
-      return;
     }
 
     const gotRows = await ensureSearchTriggered(item.req);
@@ -951,6 +975,40 @@
   }
 
   // ===================== STEP 3: DIAGNOSTIC REPORT PAGE =====================
+  function shiftExecutionTimeBack(minutesBack = 3) {
+    const labels = [...document.querySelectorAll('label, span, div, p')].filter(
+      (el) =>
+        !el.closest('#h24-auto-panel') &&
+        isVisible(el) &&
+        el.children.length <= 2 &&
+        normText(el).toLowerCase().startsWith('дата виконання')
+    );
+
+    for (const lbl of labels) {
+      let row = lbl.parentElement;
+      for (let i = 0; i < 4 && row; i++) {
+        const inputs = [...row.querySelectorAll('input')].filter((inp) => isVisible(inp) && !inp.disabled && !inp.readOnly);
+        const timeInputs = inputs.filter((inp) => /^\d{1,2}$/.test((inp.value || '').trim()));
+        if (timeInputs.length >= 2) {
+          const hInp = timeInputs[0];
+          const mInp = timeInputs[1];
+          const curH = parseInt(hInp.value.trim(), 10);
+          const curM = parseInt(mInp.value.trim(), 10);
+          if (!Number.isNaN(curH) && !Number.isNaN(curM) && curH <= 23 && curM <= 59) {
+            const total = Math.max(0, curH * 60 + curM - minutesBack);
+            const newH = String(Math.floor(total / 60)).padStart(2, '0');
+            const newM = String(total % 60).padStart(2, '0');
+            setAngularInput(hInp, newH);
+            setAngularInput(mInp, newM);
+            return `${newH}:${newM}`;
+          }
+        }
+        row = row.parentElement;
+      }
+    }
+    return null;
+  }
+
   async function handleDiagnosticReportPage(reportId) {
     state.lastReportId = reportId;
     saveState();
@@ -969,7 +1027,6 @@
     if (!state.running) return;
 
     if (!signBtn) {
-      // Можливо, звіт ВЖЕ підписаний (кнопки підписання немає)
       if (state.activeDirectionId) {
         if (!state.signedDirectionIds.includes(state.activeDirectionId)) {
           state.signedDirectionIds.push(state.activeDirectionId);
@@ -990,7 +1047,6 @@
       return;
     }
 
-    // Опційно: "Сформувати заключення"
     if (state.settings.clickGenerateConclusion) {
       const genBtn = findButtonByText('Сформувати заключення', true);
       if (genBtn && !isDisabled(genBtn)) {
@@ -1010,11 +1066,13 @@
     await sleep(1200);
 
     // Чекаємо завершення підписання або редіректу назад
-    const start = Date.now();
+    let start = Date.now();
+    let timeFixAttempts = 0;
+    let lastTimeFixAt = 0;
+
     while (Date.now() - start < 45000) {
       if (!state.running) return;
 
-      // Якщо вже редіректнуло назад на repayment — виходимо, головний цикл підхопить!
       if (getPageType().type !== 'diagnostic-report') {
         if (state.activeDirectionId && !state.signedDirectionIds.includes(state.activeDirectionId)) {
           state.signedDirectionIds.push(state.activeDirectionId);
@@ -1034,11 +1092,37 @@
       if (continueModalBtn && !isDisabled(continueModalBtn)) {
         addLog('⏭ Вікно «Відсутні спостереження» — натискаю «Продовжити»...');
         clickEl(continueModalBtn);
-        await sleep(1200);
+        start = Date.now();
+        await sleep(1400);
         continue;
       }
 
-      // Якщо кнопка "Підписати КЕП в ЕСОЗ" зникла і підписання вже не йде
+      // Якщо годинник ПК поспішає — Health24 видає «Час внесення не повинен бути в майбутньому»
+      const toastText = getToastMessages().join(' ').toLowerCase();
+      if (toastText.includes('майбутньому') && Date.now() - lastTimeFixAt > 3500) {
+        if (timeFixAttempts < 3) {
+          timeFixAttempts++;
+          lastTimeFixAt = Date.now();
+          const newTime = shiftExecutionTimeBack(timeFixAttempts === 1 ? 3 : 5);
+          if (newTime) {
+            addLog(`⏰ Помилка «Час у майбутньому» — зсуваю час на ${newTime} і підписую знову...`, 'warn');
+            await sleep(700);
+            const retrySignBtn = findButtonByText('Підписати КЕП в ЕСОЗ', true);
+            if (retrySignBtn && !isDisabled(retrySignBtn)) {
+              clickEl(retrySignBtn);
+              start = Date.now();
+              await sleep(1500);
+            }
+            continue;
+          }
+        }
+        pauseWithReason(
+          'Помилка «Час внесення не повинен бути в майбутньому». Синхронізуйте годинник Windows і натисніть «Продовжити».',
+          'error'
+        );
+        return;
+      }
+
       if (!isSigningInProgress() && !findButtonByText('Підписати КЕП в ЕСОЗ', true)) {
         if (state.activeDirectionId && !state.signedDirectionIds.includes(state.activeDirectionId)) {
           state.signedDirectionIds.push(state.activeDirectionId);
@@ -1108,19 +1192,21 @@
       pauseWithReason(`Неочікувана помилка: ${e.message}`, 'error');
     } finally {
       busy = false;
-      // Якщо URL змінився під час обробки — наступний tick підхопить нову сторінку
-      if (location.href === lastHandledUrl && state.running) {
-        // Дозволяємо повторний запуск, якщо ми ще в running на directions після обробки
+      if (state.running && (pendingDirectionsRetrigger || location.href !== lastHandledUrl)) {
         setTimeout(() => {
-          if (state.running && !busy && location.href !== lastHandledUrl) tick();
-        }, 500);
+          if (state.running && !busy && (pendingDirectionsRetrigger || location.href !== lastHandledUrl)) {
+            pendingDirectionsRetrigger = false;
+            tick();
+          }
+        }, 400);
       }
     }
   }
 
   setInterval(() => {
     if (state.running && !busy) {
-      if (location.href !== lastHandledUrl) {
+      if (pendingDirectionsRetrigger || location.href !== lastHandledUrl) {
+        pendingDirectionsRetrigger = false;
         tick();
       }
     }
