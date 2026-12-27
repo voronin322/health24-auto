@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Health24 Автоматизація направлень (Гістопатологія)
 // @namespace    https://mis.h24.ua/
-// @version      1.0.8
+// @version      1.0.9
 // @description  Автоматичний пошук, взяття в роботу, підписання авточернетки з ЛІС (або створення звіту) та погашення направлень у МІС Health24
 // @match        https://mis.h24.ua/new/*
 // @updateURL    https://raw.githubusercontent.com/voronin322/health24-auto/main/health24-auto.user.js
@@ -1009,6 +1009,20 @@
     return null;
   }
 
+  function findFormValidationError() {
+    const errEl = [...document.querySelectorAll('span, div, p, small, mat-error')].find((el) => {
+      if (el.closest('#h24-auto-panel') || !isVisible(el) || el.children.length > 1) return false;
+      const t = normText(el).toLowerCase();
+      return t === "обов'язкове поле" || t === 'обов’язкове поле' || t.includes('необхідно заповнити');
+    });
+    return errEl || null;
+  }
+
+  function getErrorToastMessages() {
+    const errToasts = [...document.querySelectorAll('.toast-error, [class*="toast-error"], .ngx-toastr.toast-error')];
+    return errToasts.filter(isVisible).map(normText).filter(Boolean);
+  }
+
   async function handleDiagnosticReportPage(reportId) {
     state.lastReportId = reportId;
     saveState();
@@ -1047,6 +1061,19 @@
       return;
     }
 
+    // Чекаємо, поки Angular підвантажить дані звіту у форму (інакше клік на 1-й секунді ігнорується!)
+    await waitFor(() => {
+      const hasServiceVal = [...document.querySelectorAll('.ng-value-label')].some(
+        (el) => !el.closest('#h24-auto-panel') && isVisible(el) && normText(el).length > 3
+      );
+      const hasSpinner = [...document.querySelectorAll('.spinner, mat-spinner, [class*="loader"], [class*="loading"]')].some(
+        (el) => !el.closest('#h24-auto-panel') && isVisible(el)
+      );
+      return hasServiceVal && !hasSpinner;
+    }, 8000, 350);
+    await sleep(600);
+    if (!state.running) return;
+
     if (state.settings.clickGenerateConclusion) {
       const genBtn = findButtonByText('Сформувати заключення', true);
       if (genBtn && !isDisabled(genBtn)) {
@@ -1056,17 +1083,21 @@
       }
     }
 
-    if (isDisabled(signBtn)) {
+    const freshSignBtn = findButtonByText('Підписати КЕП в ЕСОЗ', true);
+    if (!freshSignBtn || isDisabled(freshSignBtn)) {
       pauseWithReason('Кнопка «Підписати КЕП в ЕСОЗ» неактивна (можливо, не заповнено обов’язкове поле).', 'warn');
       return;
     }
 
     addLog(`✍ Натискаю «Підписати КЕП в ЕСОЗ» (звіт #${reportId})...`);
-    clickEl(signBtn);
-    await sleep(1200);
+    freshSignBtn.focus?.();
+    clickEl(freshSignBtn);
+    await sleep(1400);
 
     // Чекаємо завершення підписання або редіректу назад
     let start = Date.now();
+    let lastSignClickAt = Date.now();
+    let signClickAttempts = 1;
     let timeFixAttempts = 0;
     let lastTimeFixAt = 0;
 
@@ -1093,6 +1124,7 @@
         addLog('⏭ Вікно «Відсутні спостереження» — натискаю «Продовжити»...');
         clickEl(continueModalBtn);
         start = Date.now();
+        lastSignClickAt = Date.now();
         await sleep(1400);
         continue;
       }
@@ -1109,8 +1141,10 @@
             await sleep(700);
             const retrySignBtn = findButtonByText('Підписати КЕП в ЕСОЗ', true);
             if (retrySignBtn && !isDisabled(retrySignBtn)) {
+              retrySignBtn.focus?.();
               clickEl(retrySignBtn);
               start = Date.now();
+              lastSignClickAt = Date.now();
               await sleep(1500);
             }
             continue;
@@ -1123,7 +1157,45 @@
         return;
       }
 
-      if (!isSigningInProgress() && !findButtonByText('Підписати КЕП в ЕСОЗ', true)) {
+      // Інша червона помилка від Health24/ЕСОЗ — одразу показуємо, не чекаємо 45с!
+      const errToasts = getErrorToastMessages();
+      if (errToasts.length > 0 && !errToasts.join(' ').toLowerCase().includes('майбутньому')) {
+        pauseWithReason(`Помилка Health24 при підписанні #${reportId}: ${errToasts.join(' | ')}`, 'error');
+        return;
+      }
+
+      // Якщо після кліку підсвітилось незаповнене обов'язкове поле — прокручуємо до нього й ставимо паузу
+      if (!isSigningInProgress() && Date.now() - lastSignClickAt > 1800) {
+        const valErr = findFormValidationError();
+        if (valErr) {
+          valErr.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          pauseWithReason(
+            `У звіті #${reportId} не заповнене обов’язкове поле (прокрутив до нього). Заповніть, підпишіть і натисніть «Продовжити».`,
+            'warn'
+          );
+          return;
+        }
+      }
+
+      // Якщо вікно підпису не з’явилось через 5с (форма ще довантажувалась при 1-му кліку) — повторюємо клік!
+      const currentSignBtn = findButtonByText('Підписати КЕП в ЕСОЗ', true);
+      if (
+        !isSigningInProgress() &&
+        currentSignBtn &&
+        !isDisabled(currentSignBtn) &&
+        signClickAttempts < 3 &&
+        Date.now() - lastSignClickAt >= 5000
+      ) {
+        signClickAttempts++;
+        lastSignClickAt = Date.now();
+        addLog(`🔁 Вікно підпису не з’явилось — повторно натискаю «Підписати КЕП в ЕСОЗ» (спроба ${signClickAttempts}/3)...`, 'warn');
+        currentSignBtn.focus?.();
+        clickEl(currentSignBtn);
+        await sleep(1500);
+        continue;
+      }
+
+      if (!isSigningInProgress() && !currentSignBtn) {
         if (state.activeDirectionId && !state.signedDirectionIds.includes(state.activeDirectionId)) {
           state.signedDirectionIds.push(state.activeDirectionId);
           saveState();
