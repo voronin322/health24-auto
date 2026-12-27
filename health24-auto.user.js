@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Health24 Автоматизація направлень (Гістопатологія)
 // @namespace    https://mis.h24.ua/
-// @version      1.0.9
+// @version      1.0.10
 // @description  Автоматичний пошук, взяття в роботу, підписання авточернетки з ЛІС (або створення звіту) та погашення направлень у МІС Health24
 // @match        https://mis.h24.ua/new/*
 // @updateURL    https://raw.githubusercontent.com/voronin322/health24-auto/main/health24-auto.user.js
@@ -12,6 +12,7 @@
 (function () {
   'use strict';
 
+  const SCRIPT_VERSION = '1.0.10';
   const STORAGE_KEY = 'h24_auto_v1';
   const REQ_REGEX = /[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}/gi;
 
@@ -1177,21 +1178,21 @@
         }
       }
 
-      // Якщо вікно підпису не з’явилось через 5с (форма ще довантажувалась при 1-му кліку) — повторюємо клік!
+      // Якщо вікно підпису не з’явилось через 3.5с (форма/перевірка НСЗУ ще довантажувалась при 1-му кліку) — повторюємо клік!
       const currentSignBtn = findButtonByText('Підписати КЕП в ЕСОЗ', true);
       if (
         !isSigningInProgress() &&
         currentSignBtn &&
         !isDisabled(currentSignBtn) &&
-        signClickAttempts < 3 &&
-        Date.now() - lastSignClickAt >= 5000
+        signClickAttempts < 4 &&
+        Date.now() - lastSignClickAt >= 3500
       ) {
         signClickAttempts++;
         lastSignClickAt = Date.now();
-        addLog(`🔁 Вікно підпису не з’явилось — повторно натискаю «Підписати КЕП в ЕСОЗ» (спроба ${signClickAttempts}/3)...`, 'warn');
+        addLog(`🔁 Вікно підпису не з’явилось — повторно натискаю «Підписати КЕП в ЕСОЗ» (спроба ${signClickAttempts}/4)...`, 'warn');
         currentSignBtn.focus?.();
         clickEl(currentSignBtn);
-        await sleep(1500);
+        await sleep(1400);
         continue;
       }
 
@@ -1352,7 +1353,7 @@
     panel.id = 'h24-auto-panel';
     panel.innerHTML = `
       <div id="h24-auto-hdr">
-        <div class="title"><span class="dot" id="h24-dot"></span><span>H24 Авто-погашення</span></div>
+        <div class="title"><span class="dot" id="h24-dot"></span><span>H24 Авто-погашення v${SCRIPT_VERSION}</span></div>
         <span id="h24-min-btn">▼</span>
       </div>
       <div id="h24-auto-body">
