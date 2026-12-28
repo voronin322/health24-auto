@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Health24 Автоматизація направлень (Гістопатологія)
 // @namespace    https://mis.h24.ua/
-// @version      1.0.10
+// @version      1.0.11
 // @description  Автоматичний пошук, взяття в роботу, підписання авточернетки з ЛІС (або створення звіту) та погашення направлень у МІС Health24
 // @match        https://mis.h24.ua/new/*
 // @updateURL    https://raw.githubusercontent.com/voronin322/health24-auto/main/health24-auto.user.js
@@ -12,7 +12,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '1.0.10';
+  const SCRIPT_VERSION = '1.0.11';
   const STORAGE_KEY = 'h24_auto_v1';
   const REQ_REGEX = /[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}/gi;
 
@@ -36,6 +36,7 @@
       autoSign: true,
       clickGenerateConclusion: false,
       delayMs: 900,
+      signDelaySec: 3.5,
     },
   });
 
@@ -1062,17 +1063,25 @@
       return;
     }
 
-    // Чекаємо, поки Angular підвантажить дані звіту у форму (інакше клік на 1-й секунді ігнорується!)
+    // 1. Чекаємо, поки Angular підвантажить основні поля форми (послуга, виконавець, дата виконання) і зникне спінер
     await waitFor(() => {
-      const hasServiceVal = [...document.querySelectorAll('.ng-value-label')].some(
-        (el) => !el.closest('#h24-auto-panel') && isVisible(el) && normText(el).length > 3
+      const filledSelects = [...document.querySelectorAll('.ng-value-label')].filter(
+        (el) => !el.closest('#h24-auto-panel') && isVisible(el) && normText(el).length > 2
+      );
+      const hasDate = [...document.querySelectorAll('input')].some(
+        (inp) => !inp.closest('#h24-auto-panel') && isVisible(inp) && /\d{2}\.\d{2}\.\d{4}/.test(inp.value || '')
       );
       const hasSpinner = [...document.querySelectorAll('.spinner, mat-spinner, [class*="loader"], [class*="loading"]')].some(
         (el) => !el.closest('#h24-auto-panel') && isVisible(el)
       );
-      return hasServiceVal && !hasSpinner;
-    }, 8000, 350);
-    await sleep(600);
+      return filledSelects.length >= 2 && hasDate && !hasSpinner;
+    }, 10000, 350);
+    if (!state.running) return;
+
+    // 2. Додаткова налаштовувана затримка перед підписом, щоб автополя точно встигли заповнитись
+    const signDelaySec = Math.max(0.5, parseFloat(state.settings.signDelaySec) || 3.5);
+    addLog(`⏳ Чекаю ${signDelaySec}с, щоб усі поля звіту встигли автозаповнитись...`);
+    await sleep(Math.round(signDelaySec * 1000));
     if (!state.running) return;
 
     if (state.settings.clickGenerateConclusion) {
@@ -1391,6 +1400,10 @@
               Натискати «Сформувати заключення» перед підписом
             </label>
             <label>
+              Затримка перед «Підписати КЕП» (сек):
+              <input type="number" id="h24-set-sign-delay" min="0.5" max="20" step="0.5" />
+            </label>
+            <label>
               Пауза між кроками (мс):
               <input type="number" id="h24-set-delay" min="300" max="5000" step="100" />
             </label>
@@ -1416,12 +1429,14 @@
     const multiEl = panel.querySelector('#h24-set-multi');
     const autoSignEl = panel.querySelector('#h24-set-autosign');
     const conclEl = panel.querySelector('#h24-set-conclusion');
+    const signDelayEl = panel.querySelector('#h24-set-sign-delay');
     const delayEl = panel.querySelector('#h24-set-delay');
 
     filterEl.value = state.settings.serviceFilter;
     multiEl.value = state.settings.multiMode;
     autoSignEl.checked = state.settings.autoSign;
     conclEl.checked = state.settings.clickGenerateConclusion;
+    signDelayEl.value = state.settings.signDelaySec;
     delayEl.value = state.settings.delayMs;
 
     const saveSettings = () => {
@@ -1429,10 +1444,11 @@
       state.settings.multiMode = multiEl.value;
       state.settings.autoSign = autoSignEl.checked;
       state.settings.clickGenerateConclusion = conclEl.checked;
+      state.settings.signDelaySec = Math.max(0.5, parseFloat(signDelayEl.value) || 3.5);
       state.settings.delayMs = Math.max(300, parseInt(delayEl.value, 10) || 900);
       saveState();
     };
-    [filterEl, multiEl, autoSignEl, conclEl, delayEl].forEach((el) => el.addEventListener('change', saveSettings));
+    [filterEl, multiEl, autoSignEl, conclEl, signDelayEl, delayEl].forEach((el) => el.addEventListener('change', saveSettings));
 
     panel.querySelector('#h24-start-batch').onclick = () => {
       const text = panel.querySelector('#h24-req-input').value;
